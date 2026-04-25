@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Rocket Launch</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #07050f; cursor: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hint {
+    position: absolute; bottom: 32px; left: 0; right: 0;
+    text-align: center; font-family: 'Courier New', monospace;
+    font-size: 13px; letter-spacing: 0.18em;
+    color: rgba(255,255,255,0.28); pointer-events: none;
+    transition: opacity 1.2s ease; text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hint">성냥을 로켓 하단에 가져다 대세요</div>
+<script>
+(function () {
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const hint = document.getElementById('hint');
+  let W, H;
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * devicePixelRatio; cv.height = H * devicePixelRatio;
+    cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    ctx.scale(devicePixelRatio, devicePixelRatio);
+    buildStars();
+    if (phase === 'idle' || phase === 'heating') { rx = W / 2; ry = H * 0.72; }
+  }
+
+  /* ── Stars ─────────────────────────────────────────────── */
+  let stars = [];
+  let starScrollY = 0;
+
+  function buildStars() {
+    stars = Array.from({ length: 260 }, () => ({
+      x: Math.random() * W,
+      baseY: Math.random() * H,
+      r: Math.random() * 1.5 + 0.15,
+      a: Math.random() * 0.75 + 0.25,
+      tw: Math.random() * 6.28,
+      sp: Math.random() * 0.018 + 0.003,
+      depth: Math.random() * 0.7 + 0.3,
+    }));
+  }
+
+  /* ── Rocket dims ─────────────────────────────────────── */
+  const RW = 52, RH = 124;
+
+  /* ── State ───────────────────────────────────────────── */
+  let rx, ry, vx = 0, vy = 0, angle = 0, angularV = 0;
+  let thrustPhase = 0, thrustAmp = 0;
+  let phase = 'idle';
+  let heatT = 0, cdVal = 3, cdT = 0, launchT = 0;
+  let shX = 0, shY = 0;
+  let particles = [], sparks = [], streaks = [];
+  let hoverFrames = 0, matchLit = false, hintHidden = false;
+
+  function reset() {
+    rx = W / 2; ry = H * 0.72;
+    vx = 0; vy = 0; angle = 0; angularV = 0;
+    thrustPhase = 0; thrustAmp = 0;
+    phase = 'idle'; heatT = 0; cdVal = 3; cdT = 0; launchT = 0;
+    shX = 0; shY = 0; particles = []; sparks = []; streaks = [];
+    hoverFrames = 0; matchLit = false; starScrollY = 0;
+    stopEngineSound();
+    if (hintHidden) { hint.style.opacity = '1'; hintHidden = false; }
+  }
+
+  /* ── Mouse ───────────────────────────────────────────── */
+  let mx = 400, my = 300;
+  window.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
+  window.addEventListener('mouseleave', () => { mx = -999; my = -999; });
+
+  /* ── Web Audio ───────────────────────────────────────── */
+  let audioCtx = null, masterGain = null;
+  let noiseSource = null, noiseGain = null;
+  let rumbleOsc = null, rumbleGain = null;
+  let crackleOsc = null, crackleGain = null;
+  let audioActive = false;
+
+  function ensureAudio() {
+    if (audioCtx) return;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.setValueAtTime(0, audioCtx.currentTime);
+    masterGain.connect(audioCtx.destination);
+  }
+
+  function makeNoiseBuf(sec) {
+    const sr = audioCtx.sampleRate, len = sr * sec;
+    const buf = audioCtx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  function distCurve(amt) {
+    const n = 256, c = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const x = i * 2 / n - 1; c[i] = (Math.PI + amt) * x / (Math.PI + amt * Math.abs(x)); }
+    return c;
+  }
+
+  function playIgnitionPop() {
+    ensureAudio();
+    const now = audioCtx.currentTime;
+    const src = audioCtx.createBufferSource();
+    src.buffer = makeNoiseBuf(0.6); src.loop = false;
+    const bpf = audioCtx.createBiquadFilter();
+    bpf.type = 'bandpass'; bpf.frequency.value = 280; bpf.Q.value = 0.6;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.8, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+    src.connect(bpf); bpf.connect(g); g.connect(audioCtx.destination);
+    src.start(now);
+  }
+
+  function startEngineSound() {
+    if (audioActive) return;
+    ensureAudio(); audioActive = true;
+    const now = audioCtx.currentTime;
+
+    // Noise roar layer
+    noiseSource = audioCtx.createBufferSource();
+    noiseSource.buffer = makeNoiseBuf(5); noiseSource.loop = true;
+    const bpf = audioCtx.createBiquadFilter();
+    bpf.type = 'bandpass'; bpf.frequency.setValueAtTime(160, now); bpf.frequency.linearRampToValueAtTime(300, now + 1.2); bpf.Q.value = 0.75;
+    const lpf = audioCtx.createBiquadFilter(); lpf.type = 'lowpass'; lpf.frequency.value = 1100;
+    noiseGain = audioCtx.createGain(); noiseGain.gain.setValueAtTime(0, now); noiseGain.gain.linearRampToValueAtTime(0.52, now + 0.45);
+    noiseSource.connect(bpf); bpf.connect(lpf); lpf.connect(noiseGain); noiseGain.connect(masterGain);
+    noiseSource.start(now);
+
+    // Low rumble
+    rumbleOsc = audioCtx.createOscillator(); rumbleOsc.type = 'sawtooth';
+    rumbleOsc.frequency.setValueAtTime(52, now); rumbleOsc.frequency.linearRampToValueAtTime(44, now + 2.5);
+    const ws = audioCtx.createWaveShaper(); ws.curve = distCurve(200); ws.oversample = '2x';
+    const rlpf = audioCtx.createBiquadFilter(); rlpf.type = 'lowpass'; rlpf.frequency.value = 260;
+    rumbleGain = audioCtx.createGain(); rumbleGain.gain.setValueAtTime(0, now); rumbleGain.gain.linearRampToValueAtTime(0.38, now + 0.65);
+    rumbleOsc.connect(ws); ws.connect(rlpf); rlpf.connect(rumbleGain); rumbleGain.connect(masterGain);
+    rumbleOsc.start(now);
+
+    // Crackle
+    crackleOsc = audioCtx.createOscillator(); crackleOsc.type = 'square';
+    crackleOsc.frequency.setValueAtTime(108, now);
+    const cbpf = audioCtx.createBiquadFilter(); cbpf.type = 'bandpass'; cbpf.frequency.value = 860; cbpf.Q.value = 2.2;
+    crackleGain = audioCtx.createGain(); crackleGain.gain.setValueAtTime(0, now); crackleGain.gain.linearRampToValueAtTime(0.11, now + 0.9);
+    crackleOsc.connect(cbpf); cbpf.connect(crackleGain); crackleGain.connect(masterGain);
+    crackleOsc.start(now);
+
+    masterGain.gain.setValueAtTime(0, now); masterGain.gain.linearRampToValueAtTime(1.0, now + 0.5);
+  }
+
+  function updateEngineSound(intensity) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    if (rumbleOsc) rumbleOsc.frequency.setTargetAtTime(42 + intensity * 32, now, 0.25);
+    if (crackleOsc) crackleOsc.frequency.setTargetAtTime(95 + intensity * 90, now, 0.35);
+    if (noiseGain) noiseGain.gain.setTargetAtTime(0.42 + intensity * 0.32, now, 0.3);
+  }
+
+  function stopEngineSound() {
+    if (!masterGain) return;
+    const now = audioCtx.currentTime;
+    masterGain.gain.linearRampToValueAtTime(0, now + 0.9);
+    setTimeout(() => {
+      [noiseSource, rumbleOsc, crackleOsc].forEach(s => { try { s && s.stop(); } catch (e) {} });
+      noiseSource = rumbleOsc = crackleOsc = noiseGain = rumbleGain = crackleGain = null;
+      audioActive = false;
+    }, 1000);
+  }
+
+  /* ── Draw match cursor ───────────────────────────────── */
+  function drawMatch(x, y, lit) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(-0.62);
+    const sg = ctx.createLinearGradient(-3, 3, -3, 48);
+    sg.addColorStop(0, '#e0bc74'); sg.addColorStop(1, '#9a6830');
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.roundRect(-3, 3, 6, 46, 3); ctx.fill();
+    const hg = ctx.createRadialGradient(-1, -5, 1, -1, -3, 8);
+    hg.addColorStop(0, '#ff3500'); hg.addColorStop(0.5, '#c01200'); hg.addColorStop(1, '#780e00');
+    ctx.fillStyle = hg; ctx.beginPath(); ctx.ellipse(0, -4, 6, 7.5, 0, 0, Math.PI * 2); ctx.fill();
+    if (lit) {
+      const ft = Date.now() * 0.009;
+      const fl = 0.86 + Math.sin(ft) * 0.14 + Math.sin(ft * 1.7) * 0.08;
+      const fg = ctx.createRadialGradient(0, -18, 1, 0, -13, 13 * fl);
+      fg.addColorStop(0, 'rgba(255,255,200,1)'); fg.addColorStop(0.28, 'rgba(255,160,0,0.9)');
+      fg.addColorStop(0.65, 'rgba(255,50,0,0.55)'); fg.addColorStop(1, 'rgba(180,0,0,0)');
+      ctx.fillStyle = fg; ctx.beginPath();
+      ctx.moveTo(0, -2);
+      ctx.bezierCurveTo(-8, -10, -9, -20, 0, (-24 - Math.sin(ft) * 3.5) * fl);
+      ctx.bezierCurveTo(9, -20, 8, -10, 0, -2); ctx.fill();
+      ctx.shadowColor = 'rgba(255,150,0,0.7)'; ctx.shadowBlur = 18;
+      ctx.fillStyle = 'rgba(255,190,0,0.07)'; ctx.beginPath(); ctx.arc(0, -12, 16, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  /* ── Draw rocket ─────────────────────────────────────── */
+  function drawRocket(x, y, rot, glow) {
+    ctx.save(); ctx.translate(x + shX, y + shY); ctx.rotate(rot);
+    if (glow > 0) { ctx.shadowColor = `rgba(255,130,0,${glow * 0.85})`; ctx.shadowBlur = 32 * glow; }
+    ctx.fillStyle = '#3e3e50'; ctx.beginPath();
+    ctx.moveTo(-12, RH/2); ctx.lineTo(12, RH/2);
+    ctx.quadraticCurveTo(14, RH/2-7, 9, RH/2-16);
+    ctx.lineTo(-9, RH/2-16); ctx.quadraticCurveTo(-14, RH/2-7, -12, RH/2);
+    ctx.closePath(); ctx.fill();
+    if (glow > 0) {
+      const ng = ctx.createRadialGradient(0, RH/2-4, 1, 0, RH/2-8, 10);
+      ng.addColorStop(0, `rgba(255,220,80,${glow})`); ng.addColorStop(1, 'rgba(255,80,0,0)');
+      ctx.fillStyle = ng; ctx.beginPath(); ctx.ellipse(0, RH/2-10, 8, 6, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    [[-1],[1]].forEach(([s]) => {
+      const grad = ctx.createLinearGradient(s*RW/2, 0, s*(RW/2+14), 0);
+      grad.addColorStop(0, '#c83030'); grad.addColorStop(1, '#8c1c1c');
+      ctx.fillStyle = grad; ctx.beginPath();
+      ctx.moveTo(s*(RW/2-5), RH/2-16); ctx.lineTo(s*(RW/2+15), RH/2+10); ctx.lineTo(s*(RW/2-5), RH/2-36);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(220,100,100,0.4)'; ctx.lineWidth = 1; ctx.stroke();
+    });
+    const bg = ctx.createLinearGradient(-RW/2, 0, RW/2, 0);
+    bg.addColorStop(0, '#70788c'); bg.addColorStop(0.18, '#c8d0e4');
+    bg.addColorStop(0.5, '#e4eaf8'); bg.addColorStop(0.82, '#c0c8de'); bg.addColorStop(1, '#686e84');
+    ctx.fillStyle = bg; ctx.beginPath(); ctx.roundRect(-RW/2, -RH/2+20, RW, RH-36, [4,4,1,1]); ctx.fill();
+    ctx.fillStyle = 'rgba(100,110,140,0.18)'; ctx.fillRect(-RW/2, RH/2-36, RW, 10);
+    const nc = ctx.createLinearGradient(-RW/2, -RH/2, RW/2, -RH/2+26);
+    nc.addColorStop(0, '#d02535'); nc.addColorStop(0.6, '#e84555'); nc.addColorStop(1, '#f06070');
+    ctx.fillStyle = nc; ctx.beginPath();
+    ctx.moveTo(0, -RH/2); ctx.quadraticCurveTo(-RW/2+3, -RH/2+10, -RW/2, -RH/2+22);
+    ctx.lineTo(RW/2, -RH/2+22); ctx.quadraticCurveTo(RW/2-3, -RH/2+10, 0, -RH/2);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,150,160,0.35)'; ctx.lineWidth = 1.2; ctx.beginPath();
+    ctx.moveTo(-4, -RH/2+3); ctx.quadraticCurveTo(-RW/2+6, -RH/2+11, -RW/2+4, -RH/2+20); ctx.stroke();
+    ctx.fillStyle = '#101828'; ctx.beginPath(); ctx.arc(0, -RH/2+52, 12, 0, Math.PI*2); ctx.fill();
+    const wg = ctx.createRadialGradient(-3, -RH/2+49, 1, 0, -RH/2+52, 12);
+    wg.addColorStop(0, 'rgba(120,200,255,0.6)'); wg.addColorStop(0.6, 'rgba(40,80,180,0.25)'); wg.addColorStop(1, 'rgba(10,30,100,0.05)');
+    ctx.fillStyle = wg; ctx.beginPath(); ctx.arc(0, -RH/2+52, 12, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.beginPath(); ctx.ellipse(-4, -RH/2+47, 4, 2.5, -0.5, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = 'rgba(160,175,210,0.5)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(0, -RH/2+52, 12, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(80,90,120,0.22)'; ctx.lineWidth = 0.7;
+    [-9, 0, 9].forEach(lx => { ctx.beginPath(); ctx.moveTo(lx, -RH/2+22); ctx.lineTo(lx, RH/2-16); ctx.stroke(); });
+    ctx.shadowBlur = 0; ctx.restore();
+  }
+
+  /* ── Particles ───────────────────────────────────────── */
+  function spawnExhaust(x, y, power, dirAngle) {
+    const n = Math.floor(3 + power * 7);
+    for (let i = 0; i < n; i++) {
+      const isFlame = Math.random() < 0.55, spread = (Math.random()-0.5)*0.7;
+      const speed = 1.5 + Math.random()*3.5*power;
+      particles.push({
+        x: x+(Math.random()-0.5)*10, y,
+        vx: Math.sin(dirAngle+spread)*speed, vy: -Math.cos(dirAngle+spread)*speed,
+        r: isFlame ? 3+Math.random()*6*power : 6+Math.random()*10,
+        life:1, decay:0.024+Math.random()*0.03, flame:isFlame,
+      });
+    }
+  }
+  function spawnSpark(x, y) {
+    for (let i = 0; i < 3; i++) {
+      const a = Math.random()*Math.PI*2, s = 1.5+Math.random()*4;
+      sparks.push({x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s, life:1, r:1.2+Math.random()*2});
+    }
+  }
+
+  /* ── Nozzle hit test ─────────────────────────────────── */
+  function inNozzle() {
+    const dx = mx-rx, dy = my-ry;
+    const lx = dx*Math.cos(-angle)-dy*Math.sin(-angle);
+    const ly = dx*Math.sin(-angle)+dy*Math.cos(-angle);
+    return Math.abs(lx)<26 && ly>RH/2-36 && ly<RH/2+28;
+  }
+
+  /* ── Balloon physics ──────────────────────────────────── */
+  function balloonPhysics(dt) {
+    thrustPhase += dt*(4.5+Math.sin(launchT*1.4)*2.5);
+    thrustAmp = Math.min(thrustAmp+dt*280, 820);
+    const wobble = Math.sin(thrustPhase)*1.0+Math.sin(thrustPhase*1.61)*0.5
+                 + Math.sin(thrustPhase*2.83)*0.22+Math.sin(thrustPhase*4.1)*0.1;
+    const nozzleDir = angle+Math.PI+wobble;
+    const thrustDir = nozzleDir+Math.PI;
+    const force = thrustAmp*(0.65+Math.abs(Math.sin(thrustPhase))*0.65);
+    vx += Math.sin(thrustDir)*force*dt;
+    vy += -Math.cos(thrustDir)*force*dt;
+    angularV += wobble*dt*(2.5+launchT*1.5);
+    vx *= Math.pow(0.80, dt*60); vy *= Math.pow(0.80, dt*60); angularV *= Math.pow(0.87, dt*60);
+    vy += 25*dt;
+    rx += vx*dt; ry += vy*dt; angle += angularV*dt;
+
+    // Star scroll: proportional to upward speed
+    const upwardSpeed = Math.max(0, -vy);
+    starScrollY += upwardSpeed * dt * 0.6;
+
+    updateEngineSound(Math.min(launchT/3, 1));
+
+    const nx = rx+Math.sin(angle+Math.PI)*RH*0.47;
+    const ny = ry-Math.cos(angle+Math.PI)*RH*0.47;
+    spawnExhaust(nx, ny, Math.min(launchT*0.7+0.5,1.7), angle+Math.PI);
+    spawnSpark(nx, ny);
+    streaks.push({x:rx, y:ry, life:1});
+
+    if (ry>H+RH+60||ry<-RH-60||rx<-RW-60||rx>W+RW+60) { phase='done'; setTimeout(reset, 2200); }
+  }
+
+  /* ── Main loop ───────────────────────────────────────── */
+  let prev = 0;
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    const dt = Math.min((ts-prev)/1000, 0.05); prev = ts;
+    ctx.clearRect(0, 0, W, H);
+
+    // Background
+    const bgr = ctx.createRadialGradient(W*0.5,H*0.3,0,W*0.5,H*0.55,H*1.1);
+    bgr.addColorStop(0,'#18122e'); bgr.addColorStop(0.5,'#0e0a1e'); bgr.addColorStop(1,'#07050f');
+    ctx.fillStyle = bgr; ctx.fillRect(0,0,W,H);
+
+    // Stars with parallax scroll + streak effect
+    stars.forEach(s => {
+      s.tw += s.sp;
+      const a = s.a*(0.7+0.3*Math.sin(s.tw));
+      // Scroll each star down by its depth-weighted offset, wrap around screen
+      const screenY = ((s.baseY + starScrollY*s.depth) % H + H) % H;
+      ctx.fillStyle = `rgba(255,255,255,${a})`;
+      ctx.beginPath(); ctx.arc(s.x, screenY, s.r, 0, Math.PI*2); ctx.fill();
+      // Speed-streak when scrolling fast
+      if (phase==='launch' && starScrollY>30) {
+        const speed = Math.min(thrustAmp/600, 1);
+        const streakLen = s.depth * speed * 16;
+        if (streakLen > 1) {
+          ctx.strokeStyle = `rgba(255,255,255,${a*0.35})`;
+          ctx.lineWidth = s.r * 0.65;
+          ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(s.x, screenY); ctx.lineTo(s.x, screenY-streakLen); ctx.stroke();
+        }
+      }
+    });
+
+    // Ground + pad
+    if (phase!=='launch' && phase!=='done') {
+      const gr = ctx.createLinearGradient(0,H-50,0,H);
+      gr.addColorStop(0,'#1e1a36'); gr.addColorStop(1,'#0e0c1e');
+      ctx.fillStyle = gr; ctx.fillRect(0,H-50,W,50);
+      ctx.strokeStyle='rgba(90,80,160,0.2)'; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(0,H-50); ctx.lineTo(W,H-50); ctx.stroke();
+      ctx.fillStyle='#22203a'; ctx.beginPath(); ctx.roundRect(W/2-38,H-50,76,10,3); ctx.fill();
+      ctx.fillStyle='#2e2a4a'; ctx.beginPath(); ctx.roundRect(W/2-28,H-62,56,13,2); ctx.fill();
+      ctx.strokeStyle='rgba(80,75,130,0.5)'; ctx.lineWidth=3; ctx.lineCap='round';
+      [[-18,-62],[18,-62]].forEach(([ox,oy])=>{
+        ctx.beginPath(); ctx.moveTo(W/2+ox,H+oy); ctx.lineTo(W/2+ox+(ox<0?-10:10),H+oy-18); ctx.stroke();
+      });
+    }
+
+    // Nozzle highlight
+    if ((phase==='idle'||phase==='heating') && inNozzle()) {
+      ctx.save();
+      const pulse = 0.28+0.18*Math.sin(Date.now()*0.012);
+      ctx.strokeStyle=`rgba(255,150,0,${pulse})`; ctx.lineWidth=1.5; ctx.setLineDash([5,6]);
+      ctx.beginPath(); ctx.ellipse(rx,ry+RH/2-4,28,32,0,0,Math.PI*2); ctx.stroke();
+      ctx.restore();
+      spawnSpark(rx+(Math.random()-0.5)*22, ry+RH/2);
+    }
+
+    // Phase logic
+    if (phase==='idle') {
+      if (inNozzle()) {
+        hoverFrames++;
+        if (hoverFrames>25) matchLit=true;
+        if (matchLit&&hoverFrames>50) {
+          phase='heating'; heatT=0; playIgnitionPop();
+          if (!hintHidden) { hint.style.opacity='0'; hintHidden=true; }
+        }
+      } else { hoverFrames=Math.max(0,hoverFrames-2); if(hoverFrames<10) matchLit=false; }
+    }
+    if (phase==='heating') {
+      heatT+=dt; shX=(Math.random()-0.5)*3*(heatT/1.5); shY=(Math.random()-0.5)*2*(heatT/1.5);
+      spawnExhaust(rx,ry+RH/2,heatT/1.5,Math.PI); cdT+=dt;
+      if (cdT>=1) { cdT=0; cdVal--; if(cdVal<=0){phase='launch';launchT=0;shX=0;shY=0;startEngineSound();} }
+      ctx.save();
+      const sz=60+Math.sin(heatT*11)*6;
+      ctx.font=`900 ${sz}px 'Courier New',monospace`; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle=`rgba(255,220,60,${0.55+0.45*Math.sin(heatT*14)})`;
+      ctx.fillText(cdVal>0?cdVal:'IGNITE', rx, ry-RH/2-60); ctx.restore();
+    }
+    if (phase==='launch') { launchT+=dt; balloonPhysics(dt); }
+
+    // Particles
+    particles.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.life-=p.decay;p.r*=1.016;});
+    particles=particles.filter(p=>p.life>0);
+    sparks.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.vy+=0.22;p.life-=0.04;});
+    sparks=sparks.filter(p=>p.life>0);
+    streaks.forEach(s=>{s.life-=0.04;}); streaks=streaks.filter(s=>s.life>0);
+
+    streaks.forEach(s=>{
+      ctx.save(); ctx.globalAlpha=s.life*0.2;
+      ctx.fillStyle=`rgba(255,170,50,${s.life})`; ctx.beginPath(); ctx.arc(s.x,s.y,s.life*2.5,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    });
+    particles.forEach(p=>{
+      ctx.save(); ctx.globalAlpha=p.life;
+      const t=1-p.life;
+      if(p.flame) ctx.fillStyle=t<0.3?`rgba(255,255,170,${p.life})`:t<0.6?`rgba(255,135,0,${p.life})`:`rgba(170,35,0,${p.life*0.55})`;
+      else ctx.fillStyle=`rgba(130,120,110,${p.life*0.3})`;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill(); ctx.restore();
+    });
+    sparks.forEach(p=>{
+      ctx.save(); ctx.globalAlpha=p.life; ctx.fillStyle=`rgba(255,210,70,${p.life})`;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill(); ctx.restore();
+    });
+
+    if (phase!=='done') {
+      const glow=phase==='heating'?heatT/1.5:phase==='launch'?1:0;
+      drawRocket(rx, ry, angle, glow);
+    }
+    drawMatch(mx, my, matchLit);
+  }
+
+  resize();
+  window.addEventListener('resize', ()=>{ resize(); if(phase==='idle') reset(); });
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
